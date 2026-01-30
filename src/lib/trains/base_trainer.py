@@ -7,6 +7,7 @@ import torch
 from progress.bar import Bar
 from models.data_parallel import DataParallel
 from utils.utils import AverageMeter
+from utils.performance_monitor import PerformanceMonitor
 
 
 class ModelWithLoss(torch.nn.Module):
@@ -22,11 +23,12 @@ class ModelWithLoss(torch.nn.Module):
 
 class BaseTrainer(object):
   def __init__(
-    self, opt, model, optimizer=None):
+    self, opt, model, optimizer=None, performance_monitor=None):
     self.opt = opt
     self.optimizer = optimizer
     self.loss_stats, self.loss = self._get_losses(opt)
     self.model_with_loss = ModelWithLoss(model, self.loss)
+    self.performance_monitor = performance_monitor
 
   def set_device(self, gpus, chunk_sizes, device):
     if len(gpus) > 1:
@@ -45,6 +47,9 @@ class BaseTrainer(object):
     model_with_loss = self.model_with_loss
     if phase == 'train':
       model_with_loss.train()
+      # 训练开始前的hook
+      if self.performance_monitor is not None and epoch == 1:
+        self.performance_monitor.hook_before_training()
     else:
       if len(self.opt.gpus) > 1:
         model_with_loss = self.model_with_loss.module
@@ -66,12 +71,27 @@ class BaseTrainer(object):
       for k in batch:
         if k != 'meta':
           batch[k] = batch[k].to(device=opt.device, non_blocking=True)    
+      
+      # 前向传播计时
+      forward_start = time.time()
       output, loss, loss_stats = model_with_loss(batch)
       loss = loss.mean()
+      forward_time = time.time() - forward_start
+      
+      backward_time = 0
+      optimizer_time = 0
       if phase == 'train':
+        # 反向传播计时
+        backward_start = time.time()
         self.optimizer.zero_grad()
         loss.backward()
+        backward_time = time.time() - backward_start
+        
+        # 优化器更新计时
+        optimizer_start = time.time()
         self.optimizer.step()
+        optimizer_time = time.time() - optimizer_start
+      
       batch_time.update(time.time() - end)
       end = time.time()
 
@@ -96,9 +116,25 @@ class BaseTrainer(object):
       
       if opt.test:
         self.save_result(output, batch, results)
+      
+      # 记录性能指标（包含详细的step级别时间）
+      if self.performance_monitor is not None:
+        batch_size = batch['input'].size(0)
+        self.performance_monitor.record_batch(
+            batch_time.val, data_time.val, batch_size, epoch, iter_id,
+            forward_time=forward_time if phase == 'train' else None,
+            backward_time=backward_time if phase == 'train' else None,
+            optimizer_time=optimizer_time if phase == 'train' else None
+        )
+      
       del output, loss, loss_stats
     
     bar.finish()
+    
+    # Epoch结束后的hook
+    if self.performance_monitor is not None and phase == 'train':
+      self.performance_monitor.hook_after_epoch(epoch)
+    
     ret = {k: v.avg for k, v in avg_loss_stats.items()}
     ret['time'] = bar.elapsed_td.total_seconds() / 60.
     return ret, results

@@ -74,8 +74,8 @@ class CtdetLoss(torch.nn.Module):
     return loss, loss_stats
 
 class CtdetTrainer(BaseTrainer):
-  def __init__(self, opt, model, optimizer=None):
-    super(CtdetTrainer, self).__init__(opt, model, optimizer=optimizer)
+  def __init__(self, opt, model, optimizer=None, performance_monitor=None):
+    super(CtdetTrainer, self).__init__(opt, model, optimizer=optimizer, performance_monitor=performance_monitor)
   
   def _get_losses(self, opt):
     loss_states = ['loss', 'hm_loss', 'wh_loss', 'off_loss']

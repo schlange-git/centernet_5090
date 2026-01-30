@@ -36,7 +36,7 @@ After install Anaconda:
 2. Install [COCOAPI](https://github.com/cocodataset/cocoapi):
 
     ~~~
-    # COCOAPI=/path/to/clone/cocoapi
+    COCOAPI=/data/cocoapi
     git clone https://github.com/cocodataset/cocoapi.git $COCOAPI
     cd $COCOAPI/PythonAPI
     make
@@ -46,7 +46,7 @@ After install Anaconda:
 3. Clone this repo:
 
     ~~~
-    CenterNet_ROOT=/path/to/clone/CenterNet
+    CenterNet_ROOT=/data/CenterNet
     git clone https://github.com/xingyizhou/CenterNet $CenterNet_ROOT
     ~~~
 
