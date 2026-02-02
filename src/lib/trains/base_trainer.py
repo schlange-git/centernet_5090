@@ -120,11 +120,31 @@ class BaseTrainer(object):
       # 记录性能指标（包含详细的step级别时间）
       if self.performance_monitor is not None:
         batch_size = batch['input'].size(0)
+        # 提取loss统计信息（当前值和平均值）
+        loss_dict = {}
+        if phase == 'train':
+          for l in avg_loss_stats:
+            loss_dict[l] = {
+              'current': avg_loss_stats[l].val,
+              'average': avg_loss_stats[l].avg
+            }
+          # 同时保存原始loss_stats（当前batch的loss）
+          for l in loss_stats:
+            if l not in loss_dict:
+              loss_dict[l] = {
+                'current': loss_stats[l].mean().item() if isinstance(loss_stats[l], torch.Tensor) else loss_stats[l],
+                'average': avg_loss_stats[l].avg if l in avg_loss_stats else loss_stats[l].mean().item() if isinstance(loss_stats[l], torch.Tensor) else loss_stats[l]
+              }
+        
         self.performance_monitor.record_batch(
             batch_time.val, data_time.val, batch_size, epoch, iter_id,
             forward_time=forward_time if phase == 'train' else None,
             backward_time=backward_time if phase == 'train' else None,
-            optimizer_time=optimizer_time if phase == 'train' else None
+            optimizer_time=optimizer_time if phase == 'train' else None,
+            loss_stats=loss_dict if phase == 'train' else None,
+            num_iters=num_iters,
+            data_time_avg=data_time.avg if phase == 'train' else None,
+            batch_time_avg=batch_time.avg if phase == 'train' else None
         )
       
       del output, loss, loss_stats

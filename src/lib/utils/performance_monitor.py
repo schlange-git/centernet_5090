@@ -15,6 +15,13 @@ import torch
 import torch.cuda
 import numpy as np
 
+# 尝试导入psutil用于CPU监控
+try:
+    import psutil
+    PSUTIL_AVAILABLE = True
+except ImportError:
+    PSUTIL_AVAILABLE = False
+
 
 class PerformanceMonitor(object):
     """GPU模型训练性能监控器
@@ -31,20 +38,19 @@ class PerformanceMonitor(object):
         self.opt = opt
         self.model = model
         self.output_path = output_path
+        self.training_log_path = '/data/CenterNet/training_log.json'  # 训练日志单独保存
         
         # 初始化数据结构
         self.performance_data = {
             'metadata': {
                 'start_time': datetime.now().isoformat(),
-                'output_path': output_path
+                'output_path': output_path,
+                'total_epochs': getattr(opt, 'num_epochs', 140)  # 总epoch数
             },
             'environment': {},
             'model_config': {},
             'runtime_metrics': {
-                'epochs': [],
-                'batch_times': [],
-                'data_times': [],
-                'throughput': []
+                # 不再保存每个step的详细数据，只保留epoch汇总
             },
             'resource_metrics': {
                 'gpu_utilization': [],
@@ -61,18 +67,39 @@ class PerformanceMonitor(object):
             'epoch_summaries': []  # 每个epoch的汇总信息
         }
         
-        # 运行时数据收集
-        self.batch_times = deque(maxlen=1000)  # 保留最近1000个batch的时间
-        self.data_times = deque(maxlen=1000)
-        self.throughput_samples = deque(maxlen=1000)
-        self.gpu_samples = []
-        self.memory_samples = []
-        self.temperature_samples = []
-        self.power_samples = []
+        # 运行时数据收集（用于计算epoch汇总，不保存详细step数据）
+        self.current_epoch = None
+        self.current_epoch_batch_times = []  # 当前epoch的batch时间
+        self.current_epoch_data_times = []   # 当前epoch的数据加载时间
+        self.current_epoch_forward_times = []
+        self.current_epoch_backward_times = []
+        self.current_epoch_optimizer_times = []
+        self.current_epoch_samples = []      # 当前epoch的batch_size列表
+        self.current_epoch_gpu_samples = []
+        self.current_epoch_memory_samples = []
+        self.current_epoch_temperature_samples = []
+        self.current_epoch_power_samples = []
+        self.current_epoch_cpu_samples = []  # CPU利用率样本
         
         # 全局计时
         self.training_start_time = None
         self.training_end_time = None
+        
+        # 训练日志数据（step级别）
+        self.training_log_data = {
+            'metadata': {
+                'start_time': datetime.now().isoformat(),
+                'output_path': self.training_log_path
+            },
+            'steps': []
+        }
+        
+        # 初始化CPU利用率监控（psutil需要先调用一次）
+        if PSUTIL_AVAILABLE:
+            try:
+                psutil.cpu_percent(interval=None)  # 初始化
+            except Exception:
+                pass
         
         # 收集基础环境信息
         self._collect_environment_info()
@@ -182,8 +209,9 @@ class PerformanceMonitor(object):
             self.end_event = torch.cuda.Event(enable_timing=True)
     
     def record_batch(self, batch_time, data_time, batch_size, epoch, iter_id, 
-                     forward_time=None, backward_time=None, optimizer_time=None):
-        """记录一个batch的性能数据
+                     forward_time=None, backward_time=None, optimizer_time=None,
+                     loss_stats=None, num_iters=None, data_time_avg=None, batch_time_avg=None):
+        """记录一个batch的性能数据（仅用于计算epoch汇总，不保存详细数据）
         
         Args:
             batch_time: 整个batch的总耗时（秒）
@@ -194,155 +222,210 @@ class PerformanceMonitor(object):
             forward_time: 前向传播耗时（秒），可选
             backward_time: 反向传播耗时（秒），可选
             optimizer_time: 优化器更新耗时（秒），可选
+            loss_stats: 损失统计字典，可选
+            num_iters: 当前epoch的总迭代数，可选
         """
-        # 计算训练耗时（总耗时 - 数据加载耗时）
-        training_time = batch_time - data_time if batch_time > data_time else batch_time
+        # 如果epoch变化，重置当前epoch的数据
+        if self.current_epoch != epoch:
+            self.current_epoch = epoch
+            self.current_epoch_batch_times = []
+            self.current_epoch_data_times = []
+            self.current_epoch_forward_times = []
+            self.current_epoch_backward_times = []
+            self.current_epoch_optimizer_times = []
+            self.current_epoch_samples = []
+            self.current_epoch_gpu_samples = []
+            self.current_epoch_memory_samples = []
+            self.current_epoch_temperature_samples = []
+            self.current_epoch_power_samples = []
+            self.current_epoch_cpu_samples = []
         
-        # 记录时间指标
-        self.batch_times.append(batch_time)
-        self.data_times.append(data_time)
+        # 只记录用于计算epoch汇总的数据
+        self.current_epoch_batch_times.append(batch_time)
+        self.current_epoch_data_times.append(data_time)
+        if forward_time is not None:
+            self.current_epoch_forward_times.append(forward_time)
+        if backward_time is not None:
+            self.current_epoch_backward_times.append(backward_time)
+        if optimizer_time is not None:
+            self.current_epoch_optimizer_times.append(optimizer_time)
+        self.current_epoch_samples.append(batch_size)
         
-        # 计算吞吐量 (samples/sec)
-        if batch_time > 0:
-            throughput = batch_size / batch_time
-            self.throughput_samples.append(throughput)
-        
-        # 计算占比
-        data_time_ratio = (data_time / batch_time * 100) if batch_time > 0 else 0
-        training_time_ratio = (training_time / batch_time * 100) if batch_time > 0 else 0
-        
-        # 记录epoch级别的数据
-        epoch_data = {
-            'epoch': epoch,
-            'iteration': iter_id,
-            'batch_size': batch_size,
-            'timing': {
-                'total_batch_time': batch_time,
-                'data_loading_time': data_time,
-                'training_time': training_time,
-                'forward_time': forward_time,
-                'backward_time': backward_time,
-                'optimizer_time': optimizer_time
-            },
-            'time_ratio': {
-                'data_loading_ratio': data_time_ratio,
-                'training_ratio': training_time_ratio
-            },
-            'throughput_samples_per_sec': batch_size / batch_time if batch_time > 0 else 0,
-            'timestamp': datetime.now().isoformat()
-        }
-        
-        # 收集GPU资源信息
+        # 收集GPU资源信息（用于epoch汇总）
         if self.gpu_monitoring_enabled:
             gpu_stats = self._get_gpu_stats()
-            epoch_data['gpu_utilization'] = gpu_stats.get('utilization', 0)
-            epoch_data['memory_used_mb'] = gpu_stats.get('memory_used_mb', 0)
-            epoch_data['memory_total_mb'] = gpu_stats.get('memory_total_mb', 0)
-            epoch_data['temperature'] = gpu_stats.get('temperature', 0)
-            epoch_data['power_watts'] = gpu_stats.get('power_watts', 0)
+            self.current_epoch_gpu_samples.append(gpu_stats.get('utilization', 0))
+            self.current_epoch_memory_samples.append(gpu_stats.get('memory_used_mb', 0))
+            self.current_epoch_temperature_samples.append(gpu_stats.get('temperature', 0))
+            self.current_epoch_power_samples.append(gpu_stats.get('power_watts', 0))
+        
+        # 收集CPU利用率信息（非阻塞方式）
+        if PSUTIL_AVAILABLE:
+            try:
+                # 使用非阻塞方式获取CPU利用率（interval=None表示使用上次调用后的差值）
+                cpu_percent = psutil.cpu_percent(interval=None)
+                # 只记录有效值（>0表示已经初始化过）
+                if cpu_percent >= 0:
+                    self.current_epoch_cpu_samples.append(cpu_percent)
+            except Exception:
+                pass
+        
+        # 记录训练日志（step级别，保存到单独的JSON文件）
+        if loss_stats is not None:
+            total_epochs = self.performance_data['metadata'].get('total_epochs', 140)
             
-            # 保存到样本列表
-            self.gpu_samples.append(gpu_stats.get('utilization', 0))
-            self.memory_samples.append(gpu_stats.get('memory_used_mb', 0))
-            self.temperature_samples.append(gpu_stats.get('temperature', 0))
-            self.power_samples.append(gpu_stats.get('power_watts', 0))
-        
-        self.performance_data['runtime_metrics']['epochs'].append(epoch_data)
-        
-        # 实时保存到JSON（异步，不阻塞训练）
-        try:
-            self._save_incremental()
-        except Exception as e:
-            # 静默失败，不影响训练
-            pass
+            # 处理loss数据
+            processed_losses = {}
+            for k, v in loss_stats.items():
+                if isinstance(v, dict):
+                    # 如果已经是字典格式（包含current和average）
+                    processed_losses[k] = {
+                        'current': float(v.get('current', 0)),
+                        'average': float(v.get('average', 0))
+                    }
+                elif isinstance(v, torch.Tensor):
+                    processed_losses[k] = float(v.item() if v.numel() == 1 else v.mean().item())
+                else:
+                    processed_losses[k] = float(v)
+            
+            step_log = {
+                'epoch': epoch,
+                'epoch_progress': f'{epoch}/{total_epochs}',
+                'iteration': iter_id,
+                'iteration_progress': f'{iter_id}/{num_iters}' if num_iters else f'{iter_id}',
+                'batch_size': batch_size,
+                'losses': processed_losses,
+                'timing': {
+                    'data_time': float(data_time),
+                    'data_time_avg': float(data_time_avg) if data_time_avg is not None else float(data_time),
+                    'batch_time': float(batch_time),
+                    'batch_time_avg': float(batch_time_avg) if batch_time_avg is not None else float(batch_time),
+                    'net_time': float(batch_time - data_time)
+                },
+                'timestamp': datetime.now().isoformat()
+            }
+            
+            self.training_log_data['steps'].append(step_log)
+            
+            # 实时保存训练日志到JSON（每10个step保存一次，减少IO）
+            if iter_id % 10 == 0 or iter_id == num_iters - 1:
+                try:
+                    self._save_training_log()
+                except Exception:
+                    pass  # 静默失败，不影响训练
     
     def hook_before_training(self):
         """训练开始前的hook"""
         self.training_start_time = time.time()
         self.performance_data['metadata']['training_started'] = datetime.now().isoformat()
-        print("性能监控Hook: 训练即将开始")
+        total_epochs = self.performance_data['metadata'].get('total_epochs', 140)
+        print(f"性能监控Hook: 训练即将开始 (总epoch数: {total_epochs})")
     
     def hook_after_epoch(self, epoch):
         """每个epoch结束后的hook"""
-        # 从当前epoch的所有数据中计算汇总
-        epochs_data = self.performance_data['runtime_metrics']['epochs']
-        current_epoch_data = [d for d in epochs_data if d.get('epoch') == epoch]
+        # 从当前epoch收集的数据中计算汇总
+        if len(self.current_epoch_batch_times) == 0:
+            print(f"\n性能监控Hook [Epoch {epoch}]: 没有收集到batch数据，跳过汇总")
+            return
         
-        if len(current_epoch_data) > 0:
-            # 计算当前epoch的总时间
-            total_batch_time = sum(d.get('timing', {}).get('total_batch_time', d.get('batch_time', 0)) for d in current_epoch_data)
-            total_data_time = sum(d.get('timing', {}).get('data_loading_time', d.get('data_time', 0)) for d in current_epoch_data)
-            total_training_time = sum(d.get('timing', {}).get('training_time', 0) for d in current_epoch_data)
-            total_forward_time = sum(d.get('timing', {}).get('forward_time', 0) or 0 for d in current_epoch_data)
-            total_backward_time = sum(d.get('timing', {}).get('backward_time', 0) or 0 for d in current_epoch_data)
-            total_optimizer_time = sum(d.get('timing', {}).get('optimizer_time', 0) or 0 for d in current_epoch_data)
-            total_samples = sum(d.get('batch_size', 0) for d in current_epoch_data)
-            num_batches = len(current_epoch_data)
-            
-            # 计算平均值和占比
-            avg_batch_time = total_batch_time / num_batches if num_batches > 0 else 0
-            avg_data_time = total_data_time / num_batches if num_batches > 0 else 0
-            avg_training_time = total_training_time / num_batches if num_batches > 0 else 0
-            
-            data_ratio = (total_data_time / total_batch_time * 100) if total_batch_time > 0 else 0
-            training_ratio = (total_training_time / total_batch_time * 100) if total_batch_time > 0 else 0
-            forward_ratio = (total_forward_time / total_batch_time * 100) if total_batch_time > 0 and total_forward_time > 0 else 0
-            backward_ratio = (total_backward_time / total_batch_time * 100) if total_batch_time > 0 and total_backward_time > 0 else 0
-            optimizer_ratio = (total_optimizer_time / total_batch_time * 100) if total_batch_time > 0 and total_optimizer_time > 0 else 0
-            
-            # 创建epoch汇总信息
-            epoch_summary = {
-                'epoch': epoch,
-                'num_batches': num_batches,
-                'total_samples': total_samples,
-                'timing': {
-                    'total_batch_time_seconds': total_batch_time,
-                    'total_data_loading_time_seconds': total_data_time,
-                    'total_training_time_seconds': total_training_time,
-                    'total_forward_time_seconds': total_forward_time,
-                    'total_backward_time_seconds': total_backward_time,
-                    'total_optimizer_time_seconds': total_optimizer_time
-                },
-                'averages': {
-                    'avg_batch_time_ms': avg_batch_time * 1000,
-                    'avg_data_time_ms': avg_data_time * 1000,
-                    'avg_training_time_ms': avg_training_time * 1000
-                },
-                'ratios': {
-                    'data_loading_ratio': data_ratio,
-                    'training_ratio': training_ratio,
-                    'forward_ratio': forward_ratio,
-                    'backward_ratio': backward_ratio,
-                    'optimizer_ratio': optimizer_ratio
-                },
-                'throughput_samples_per_sec': total_samples / total_batch_time if total_batch_time > 0 else 0,
-                'timestamp': datetime.now().isoformat()
+        # 计算当前epoch的总时间
+        total_batch_time = sum(self.current_epoch_batch_times)
+        total_data_time = sum(self.current_epoch_data_times)
+        total_training_time = total_batch_time - total_data_time
+        total_forward_time = sum(self.current_epoch_forward_times) if self.current_epoch_forward_times else 0
+        total_backward_time = sum(self.current_epoch_backward_times) if self.current_epoch_backward_times else 0
+        total_optimizer_time = sum(self.current_epoch_optimizer_times) if self.current_epoch_optimizer_times else 0
+        total_samples = sum(self.current_epoch_samples)
+        num_batches = len(self.current_epoch_batch_times)
+        
+        # 计算平均值和占比
+        avg_batch_time = total_batch_time / num_batches if num_batches > 0 else 0
+        avg_data_time = total_data_time / num_batches if num_batches > 0 else 0
+        avg_training_time = total_training_time / num_batches if num_batches > 0 else 0
+        
+        data_ratio = (total_data_time / total_batch_time * 100) if total_batch_time > 0 else 0
+        training_ratio = (total_training_time / total_batch_time * 100) if total_batch_time > 0 else 0
+        forward_ratio = (total_forward_time / total_batch_time * 100) if total_batch_time > 0 and total_forward_time > 0 else 0
+        backward_ratio = (total_backward_time / total_batch_time * 100) if total_batch_time > 0 and total_backward_time > 0 else 0
+        optimizer_ratio = (total_optimizer_time / total_batch_time * 100) if total_batch_time > 0 and total_optimizer_time > 0 else 0
+        
+        # 创建epoch汇总信息
+        epoch_summary = {
+            'epoch': epoch,
+            'num_batches': num_batches,
+            'total_samples': total_samples,
+            'timing': {
+                'total_batch_time_seconds': total_batch_time,
+                'total_data_loading_time_seconds': total_data_time,
+                'total_training_time_seconds': total_training_time,
+                'total_forward_time_seconds': total_forward_time,
+                'total_backward_time_seconds': total_backward_time,
+                'total_optimizer_time_seconds': total_optimizer_time
+            },
+            'averages': {
+                'avg_batch_time_ms': avg_batch_time * 1000,
+                'avg_data_time_ms': avg_data_time * 1000,
+                'avg_training_time_ms': avg_training_time * 1000
+            },
+            'ratios': {
+                'data_loading_ratio': data_ratio,
+                'training_ratio': training_ratio,
+                'forward_ratio': forward_ratio,
+                'backward_ratio': backward_ratio,
+                'optimizer_ratio': optimizer_ratio
+            },
+            'throughput_samples_per_sec': total_samples / total_batch_time if total_batch_time > 0 else 0,
+            'timestamp': datetime.now().isoformat()
+        }
+        
+        # 添加CPU和GPU利用率信息
+        if len(self.current_epoch_cpu_samples) > 0:
+            epoch_summary['cpu_utilization'] = {
+                'mean': float(np.mean(self.current_epoch_cpu_samples)),
+                'max': float(np.max(self.current_epoch_cpu_samples)),
+                'min': float(np.min(self.current_epoch_cpu_samples))
             }
-            
-            # 添加到epoch_summaries
-            self.performance_data['epoch_summaries'].append(epoch_summary)
-            
-            # 输出epoch统计
-            print(f"\n性能监控Hook [Epoch {epoch} 完成]:")
-            print(f"  总Batch数: {num_batches}, 总样本数: {total_samples}")
-            print(f"  总Batch时间: {total_batch_time:.2f}秒 ({total_batch_time/60:.2f}分钟)")
-            print(f"  平均Batch时间: {avg_batch_time*1000:.2f}ms")
-            print(f"  数据加载: {total_data_time:.2f}秒 ({data_ratio:.1f}%)")
-            print(f"  训练: {total_training_time:.2f}秒 ({training_ratio:.1f}%)")
-            if total_forward_time > 0:
-                print(f"    前向: {total_forward_time:.2f}秒 ({forward_ratio:.1f}%)")
-            if total_backward_time > 0:
-                print(f"    反向: {total_backward_time:.2f}秒 ({backward_ratio:.1f}%)")
-            if total_optimizer_time > 0:
-                print(f"    优化器: {total_optimizer_time:.2f}秒 ({optimizer_ratio:.1f}%)")
-            if total_batch_time > 0:
-                print(f"  吞吐量: {total_samples / total_batch_time:.2f} samples/sec")
-            
-            # 保存epoch汇总
-            try:
-                self._save_incremental()
-            except Exception as e:
-                pass
+        
+        if len(self.current_epoch_gpu_samples) > 0:
+            epoch_summary['gpu_utilization'] = {
+                'mean': float(np.mean(self.current_epoch_gpu_samples)),
+                'max': float(np.max(self.current_epoch_gpu_samples)),
+                'min': float(np.min(self.current_epoch_gpu_samples))
+            }
+        
+        # 添加到epoch_summaries
+        self.performance_data['epoch_summaries'].append(epoch_summary)
+        
+        # 输出epoch统计
+        total_epochs = self.performance_data['metadata'].get('total_epochs', 140)
+        print(f"\n性能监控Hook [Epoch {epoch}/{total_epochs} 完成]:")
+        print(f"  总Batch数: {num_batches}, 总样本数: {total_samples}")
+        print(f"  总Batch时间: {total_batch_time:.2f}秒 ({total_batch_time/60:.2f}分钟)")
+        print(f"  平均Batch时间: {avg_batch_time*1000:.2f}ms")
+        print(f"  数据加载: {total_data_time:.2f}秒 ({data_ratio:.1f}%)")
+        print(f"  训练: {total_training_time:.2f}秒 ({training_ratio:.1f}%)")
+        if total_forward_time > 0:
+            print(f"    前向: {total_forward_time:.2f}秒 ({forward_ratio:.1f}%)")
+        if total_backward_time > 0:
+            print(f"    反向: {total_backward_time:.2f}秒 ({backward_ratio:.1f}%)")
+        if total_optimizer_time > 0:
+            print(f"    优化器: {total_optimizer_time:.2f}秒 ({optimizer_ratio:.1f}%)")
+        if total_batch_time > 0:
+            print(f"  吞吐量: {total_samples / total_batch_time:.2f} samples/sec")
+        
+        # 输出资源利用率
+        if len(self.current_epoch_cpu_samples) > 0:
+            avg_cpu = np.mean(self.current_epoch_cpu_samples)
+            print(f"  CPU利用率: {avg_cpu:.2f}%")
+        if len(self.current_epoch_gpu_samples) > 0:
+            avg_gpu = np.mean(self.current_epoch_gpu_samples)
+            print(f"  GPU利用率: {avg_gpu:.2f}%")
+        
+        # 保存epoch汇总到JSON
+        try:
+            self._save_incremental()
+        except Exception as e:
+            pass
     
     def hook_after_training(self):
         """训练完成后的hook - 输出总耗时和占比"""
@@ -352,7 +435,7 @@ class PerformanceMonitor(object):
         self.training_end_time = time.time()
         total_training_wall_time = self.training_end_time - self.training_start_time
         
-        # 从所有epoch数据中累加总时间
+        # 从所有epoch汇总中累加总时间
         total_data_time = 0
         total_training_time = 0
         total_forward_time = 0
@@ -361,31 +444,29 @@ class PerformanceMonitor(object):
         total_batch_time = 0
         total_samples = 0
         
-        epochs_data = self.performance_data['runtime_metrics']['epochs']
-        for epoch_data in epochs_data:
-            # 兼容旧格式和新格式
-            if 'timing' in epoch_data:
-                timing = epoch_data['timing']
-                batch_time = timing.get('total_batch_time', 0)
-                data_time = timing.get('data_loading_time', 0)
-                training_time = timing.get('training_time', 0)
-                forward_time = timing.get('forward_time', 0) or 0
-                backward_time = timing.get('backward_time', 0) or 0
-                optimizer_time = timing.get('optimizer_time', 0) or 0
-            else:
-                # 旧格式兼容
-                batch_time = epoch_data.get('batch_time', 0)
-                data_time = epoch_data.get('data_time', 0)
-                training_time = batch_time - data_time if batch_time > data_time else batch_time
-                forward_time = backward_time = optimizer_time = 0
+        # 收集所有epoch的CPU和GPU利用率
+        all_cpu_utilizations = []
+        all_gpu_utilizations = []
+        
+        epoch_summaries = self.performance_data.get('epoch_summaries', [])
+        for epoch_summary in epoch_summaries:
+            timing = epoch_summary.get('timing', {})
+            total_batch_time += timing.get('total_batch_time_seconds', 0)
+            total_data_time += timing.get('total_data_loading_time_seconds', 0)
+            total_training_time += timing.get('total_training_time_seconds', 0)
+            total_forward_time += timing.get('total_forward_time_seconds', 0)
+            total_backward_time += timing.get('total_backward_time_seconds', 0)
+            total_optimizer_time += timing.get('total_optimizer_time_seconds', 0)
+            total_samples += epoch_summary.get('total_samples', 0)
             
-            total_batch_time += batch_time
-            total_data_time += data_time
-            total_training_time += training_time
-            total_forward_time += forward_time
-            total_backward_time += backward_time
-            total_optimizer_time += optimizer_time
-            total_samples += epoch_data.get('batch_size', 0)
+            # 收集CPU和GPU利用率
+            if 'cpu_utilization' in epoch_summary:
+                cpu_util = epoch_summary['cpu_utilization']
+                all_cpu_utilizations.append(cpu_util.get('mean', 0))
+            
+            if 'gpu_utilization' in epoch_summary:
+                gpu_util = epoch_summary['gpu_utilization']
+                all_gpu_utilizations.append(gpu_util.get('mean', 0))
         
         # 计算占比（基于总batch时间）
         if total_batch_time > 0:
@@ -397,8 +478,17 @@ class PerformanceMonitor(object):
         else:
             data_ratio = training_ratio = forward_ratio = backward_ratio = optimizer_ratio = 0
         
+        # 计算CPU和GPU平均利用率
+        avg_cpu_utilization = float(np.mean(all_cpu_utilizations)) if len(all_cpu_utilizations) > 0 else 0
+        avg_gpu_utilization = float(np.mean(all_gpu_utilizations)) if len(all_gpu_utilizations) > 0 else 0
+        
         # 保存到performance_data
+        total_epochs = self.performance_data['metadata'].get('total_epochs', 140)
+        completed_epochs = len(epoch_summaries)
         self.performance_data['training_summary'] = {
+            'total_epochs': total_epochs,
+            'completed_epochs': completed_epochs,
+            'epoch_progress': f'{completed_epochs}/{total_epochs}',
             'total_wall_time_seconds': total_training_wall_time,
             'total_wall_time_hours': total_training_wall_time / 3600,
             'total_batch_time_seconds': total_batch_time,
@@ -414,12 +504,35 @@ class PerformanceMonitor(object):
                 'forward_ratio': forward_ratio,
                 'backward_ratio': backward_ratio,
                 'optimizer_ratio': optimizer_ratio
+            },
+            'resource_utilization': {
+                'cpu_utilization_percent': {
+                    'mean': avg_cpu_utilization,
+                    'max': float(np.max(all_cpu_utilizations)) if len(all_cpu_utilizations) > 0 else 0,
+                    'min': float(np.min(all_cpu_utilizations)) if len(all_cpu_utilizations) > 0 else 0
+                },
+                'gpu_utilization_percent': {
+                    'mean': avg_gpu_utilization,
+                    'max': float(np.max(all_gpu_utilizations)) if len(all_gpu_utilizations) > 0 else 0,
+                    'min': float(np.min(all_gpu_utilizations)) if len(all_gpu_utilizations) > 0 else 0
+                }
             }
         }
         
+        # 更新训练日志的元数据
+        self.training_log_data['metadata']['end_time'] = datetime.now().isoformat()
+        self.training_log_data['metadata']['total_epochs'] = total_epochs
+        self.training_log_data['metadata']['completed_epochs'] = completed_epochs
+        self.training_log_data['metadata']['total_steps'] = len(self.training_log_data['steps'])
+        self.training_log_data['metadata']['total_wall_time_seconds'] = total_training_wall_time
+        self._save_training_log()
+        print(f"\n训练日志已保存到: {self.training_log_path}")
+        
         # 输出总统计信息
+        total_epochs = self.performance_data['metadata'].get('total_epochs', 140)
+        completed_epochs = len(epoch_summaries)
         print("\n" + "="*60)
-        print("性能监控Hook: 训练完成 - 总统计信息")
+        print(f"性能监控Hook: 训练完成 - 总统计信息 ({completed_epochs}/{total_epochs} epochs)")
         print("="*60)
         print(f"总耗时（墙钟时间）: {total_training_wall_time/3600:.2f} 小时 ({total_training_wall_time:.2f} 秒)")
         print(f"\n总Batch时间: {total_batch_time:.2f} 秒 ({total_batch_time/3600:.2f} 小时)")
@@ -435,6 +548,13 @@ class PerformanceMonitor(object):
         if total_batch_time > 0:
             print(f"平均吞吐量: {total_samples / total_batch_time:.2f} samples/sec")
         
+        # 输出资源利用率
+        print(f"\n资源利用率:")
+        if len(all_cpu_utilizations) > 0:
+            print(f"  CPU平均利用率: {avg_cpu_utilization:.2f}% (最大: {np.max(all_cpu_utilizations):.2f}%, 最小: {np.min(all_cpu_utilizations):.2f}%)")
+        if len(all_gpu_utilizations) > 0:
+            print(f"  GPU平均利用率: {avg_gpu_utilization:.2f}% (最大: {np.max(all_gpu_utilizations):.2f}%, 最小: {np.min(all_gpu_utilizations):.2f}%)")
+        
         # 输出epoch汇总表格
         print("\n" + "="*60)
         print("Epoch汇总表格:")
@@ -443,21 +563,23 @@ class PerformanceMonitor(object):
         print("-"*60)
         
         # 显示每个epoch的信息
-        for epoch_summary in self.performance_data.get('epoch_summaries', []):
+        epoch_summaries = self.performance_data.get('epoch_summaries', [])
+        for epoch_summary in epoch_summaries:
             epoch_num = epoch_summary['epoch']
             num_batches = epoch_summary['num_batches']
-            total_samples = epoch_summary['total_samples']
-            total_batch_time = epoch_summary['timing']['total_batch_time_seconds']
+            epoch_samples = epoch_summary['total_samples']
+            epoch_batch_time = epoch_summary['timing']['total_batch_time_seconds']
             data_ratio = epoch_summary['ratios']['data_loading_ratio']
             training_ratio = epoch_summary['ratios']['training_ratio']
             throughput = epoch_summary['throughput_samples_per_sec']
             
-            print(f"{epoch_num:<8} {num_batches:<10} {total_samples:<12} {total_batch_time:<15.2f} "
+            print(f"{epoch_num:<8} {num_batches:<10} {epoch_samples:<12} {epoch_batch_time:<15.2f} "
                   f"{data_ratio:<15.2f} {training_ratio:<12.2f} {throughput:<12.2f}")
         
         # 显示总计
         print("-"*60)
-        print(f"{'TOTAL':<8} {len(epochs_data):<10} {total_samples:<12} {total_batch_time:<15.2f} "
+        total_batches = sum(es['num_batches'] for es in epoch_summaries)
+        print(f"{'TOTAL':<8} {total_batches:<10} {total_samples:<12} {total_batch_time:<15.2f} "
               f"{data_ratio:<15.2f} {training_ratio:<12.2f} {total_samples / total_batch_time if total_batch_time > 0 else 0:<12.2f}")
         print("="*60)
     
@@ -519,14 +641,28 @@ class PerformanceMonitor(object):
         return stats
     
     def compute_stability_metrics(self):
-        """计算稳定性指标"""
+        """计算稳定性指标（基于所有epoch汇总数据）"""
         stability = self.performance_data['stability_metrics']
         
-        # Batch时间统计
-        if len(self.batch_times) > 0:
-            batch_times_list = list(self.batch_times)
-            data_times_list = list(self.data_times)
-            training_times_list = [bt - dt for bt, dt in zip(batch_times_list, data_times_list)]
+        # 从epoch汇总中收集所有batch时间
+        epoch_summaries = self.performance_data.get('epoch_summaries', [])
+        if len(epoch_summaries) > 0:
+            # 收集所有epoch的平均batch时间
+            batch_times_list = []
+            data_times_list = []
+            training_times_list = []
+            throughput_list = []
+            
+            for epoch_summary in epoch_summaries:
+                avg_batch_time = epoch_summary['averages']['avg_batch_time_ms'] / 1000
+                avg_data_time = epoch_summary['averages']['avg_data_time_ms'] / 1000
+                avg_training_time = epoch_summary['averages']['avg_training_time_ms'] / 1000
+                throughput = epoch_summary['throughput_samples_per_sec']
+                
+                batch_times_list.append(avg_batch_time)
+                data_times_list.append(avg_data_time)
+                training_times_list.append(avg_training_time)
+                throughput_list.append(throughput)
             
             stability['batch_time_stats'] = {
                 'mean': float(np.mean(batch_times_list)),
@@ -564,61 +700,31 @@ class PerformanceMonitor(object):
                 'p99': float(np.percentile(sorted_times, 99))
             }
         
-        # 吞吐量统计
-        if len(self.throughput_samples) > 0:
-            throughput_list = list(self.throughput_samples)
-            stability['throughput_stats'] = {
-                'mean': float(np.mean(throughput_list)),
-                'std': float(np.std(throughput_list)),
-                'min': float(np.min(throughput_list)),
-                'max': float(np.max(throughput_list)),
-                'cv': float(np.std(throughput_list) / np.mean(throughput_list)) if np.mean(throughput_list) > 0 else 0,
-                'count': len(throughput_list)
-            }
-        
-        # GPU资源统计
-        if len(self.gpu_samples) > 0:
-            self.performance_data['resource_metrics']['gpu_utilization'] = {
-                'mean': float(np.mean(self.gpu_samples)),
-                'max': float(np.max(self.gpu_samples)),
-                'min': float(np.min(self.gpu_samples))
-            }
-        
-        if len(self.memory_samples) > 0:
-            self.performance_data['resource_metrics']['memory_usage'] = {
-                'mean_mb': float(np.mean(self.memory_samples)),
-                'peak_mb': float(np.max(self.memory_samples)),
-                'min_mb': float(np.min(self.memory_samples))
-            }
-        
-        if len(self.temperature_samples) > 0:
-            self.performance_data['resource_metrics']['temperature'] = {
-                'mean': float(np.mean(self.temperature_samples)),
-                'max': float(np.max(self.temperature_samples)),
-                'min': float(np.min(self.temperature_samples))
-            }
-        
-        if len(self.power_samples) > 0:
-            self.performance_data['resource_metrics']['power'] = {
-                'mean_watts': float(np.mean(self.power_samples)),
-                'max_watts': float(np.max(self.power_samples)),
-                'min_watts': float(np.min(self.power_samples))
-            }
-        
-        # 计算step级别的详细统计（从epoch数据中提取）
-        if len(self.performance_data['runtime_metrics']['epochs']) > 0:
+            # 吞吐量统计
+            if len(throughput_list) > 0:
+                stability['throughput_stats'] = {
+                    'mean': float(np.mean(throughput_list)),
+                    'std': float(np.std(throughput_list)),
+                    'min': float(np.min(throughput_list)),
+                    'max': float(np.max(throughput_list)),
+                    'cv': float(np.std(throughput_list) / np.mean(throughput_list)) if np.mean(throughput_list) > 0 else 0,
+                    'count': len(throughput_list)
+                }
+            
+            # 计算step级别的详细统计（从epoch汇总中提取平均值）
             forward_times = []
             backward_times = []
             optimizer_times = []
             
-            for epoch_data in self.performance_data['runtime_metrics']['epochs']:
-                timing = epoch_data.get('timing', {})
-                if timing.get('forward_time') is not None:
-                    forward_times.append(timing['forward_time'])
-                if timing.get('backward_time') is not None:
-                    backward_times.append(timing['backward_time'])
-                if timing.get('optimizer_time') is not None:
-                    optimizer_times.append(timing['optimizer_time'])
+            for epoch_summary in epoch_summaries:
+                timing = epoch_summary.get('timing', {})
+                num_batches = epoch_summary.get('num_batches', 1)
+                if timing.get('total_forward_time_seconds', 0) > 0:
+                    forward_times.append(timing['total_forward_time_seconds'] / num_batches)
+                if timing.get('total_backward_time_seconds', 0) > 0:
+                    backward_times.append(timing['total_backward_time_seconds'] / num_batches)
+                if timing.get('total_optimizer_time_seconds', 0) > 0:
+                    optimizer_times.append(timing['total_optimizer_time_seconds'] / num_batches)
             
             if forward_times:
                 stability['forward_time_stats'] = {
@@ -643,6 +749,35 @@ class PerformanceMonitor(object):
                     'min': float(np.min(optimizer_times)),
                     'max': float(np.max(optimizer_times))
                 }
+        
+        # GPU资源统计（从最后一个epoch的数据中获取）
+        if len(self.current_epoch_gpu_samples) > 0:
+            self.performance_data['resource_metrics']['gpu_utilization'] = {
+                'mean': float(np.mean(self.current_epoch_gpu_samples)),
+                'max': float(np.max(self.current_epoch_gpu_samples)),
+                'min': float(np.min(self.current_epoch_gpu_samples))
+            }
+        
+        if len(self.current_epoch_memory_samples) > 0:
+            self.performance_data['resource_metrics']['memory_usage'] = {
+                'mean_mb': float(np.mean(self.current_epoch_memory_samples)),
+                'peak_mb': float(np.max(self.current_epoch_memory_samples)),
+                'min_mb': float(np.min(self.current_epoch_memory_samples))
+            }
+        
+        if len(self.current_epoch_temperature_samples) > 0:
+            self.performance_data['resource_metrics']['temperature'] = {
+                'mean': float(np.mean(self.current_epoch_temperature_samples)),
+                'max': float(np.max(self.current_epoch_temperature_samples)),
+                'min': float(np.min(self.current_epoch_temperature_samples))
+            }
+        
+        if len(self.current_epoch_power_samples) > 0:
+            self.performance_data['resource_metrics']['power'] = {
+                'mean_watts': float(np.mean(self.current_epoch_power_samples)),
+                'max_watts': float(np.max(self.current_epoch_power_samples)),
+                'min_watts': float(np.min(self.current_epoch_power_samples))
+            }
     
     def _save_incremental(self):
         """增量保存（不计算稳定性指标，快速保存）"""
@@ -658,15 +793,33 @@ class PerformanceMonitor(object):
         except Exception:
             pass  # 静默失败
     
+    def _save_training_log(self):
+        """保存训练日志到单独的JSON文件"""
+        self.training_log_data['metadata']['last_update'] = datetime.now().isoformat()
+        
+        output_dir = os.path.dirname(self.training_log_path)
+        if output_dir and not os.path.exists(output_dir):
+            os.makedirs(output_dir, exist_ok=True)
+        
+        try:
+            with open(self.training_log_path, 'w', encoding='utf-8') as f:
+                json.dump(self.training_log_data, f, indent=2, ensure_ascii=False)
+        except Exception:
+            pass  # 静默失败
+    
     def save(self, force=False):
         """保存性能数据到JSON文件
         
         Args:
-            force: 如果为True，强制保存（即使没有batch数据）；否则只在有数据时保存
+            force: 如果为True，强制保存（即使没有epoch数据）；否则只在有数据时保存
         """
         # 更新元数据
         self.performance_data['metadata']['last_update'] = datetime.now().isoformat()
-        if force or len(self.batch_times) > 0:
+        
+        # 检查是否有epoch汇总数据
+        has_epoch_data = len(self.performance_data.get('epoch_summaries', [])) > 0
+        
+        if force or has_epoch_data:
             self.performance_data['metadata']['end_time'] = datetime.now().isoformat()
         
         # 如果训练已完成，调用hook_after_training计算总统计
@@ -674,7 +827,7 @@ class PerformanceMonitor(object):
             self.hook_after_training()
         
         # 计算稳定性指标（只在有数据时）
-        if len(self.batch_times) > 0:
+        if has_epoch_data:
             self.compute_stability_metrics()
         
         # 确保输出目录存在
@@ -707,14 +860,17 @@ class PerformanceMonitor(object):
             }
         }
         
-        if len(self.batch_times) > 0:
-            batch_times_list = list(self.batch_times)
-            data_times_list = list(self.data_times)
-            training_times_list = [bt - dt for bt, dt in zip(batch_times_list, data_times_list)]
+        epoch_summaries = self.performance_data.get('epoch_summaries', [])
+        if len(epoch_summaries) > 0:
+            # 从所有epoch汇总中计算平均值
+            avg_batch_times = [es['averages']['avg_batch_time_ms'] / 1000 for es in epoch_summaries]
+            avg_data_times = [es['averages']['avg_data_time_ms'] / 1000 for es in epoch_summaries]
+            avg_training_times = [es['averages']['avg_training_time_ms'] / 1000 for es in epoch_summaries]
+            throughputs = [es['throughput_samples_per_sec'] for es in epoch_summaries]
             
-            avg_batch_time = np.mean(batch_times_list)
-            avg_data_time = np.mean(data_times_list)
-            avg_training_time = np.mean(training_times_list)
+            avg_batch_time = np.mean(avg_batch_times) if avg_batch_times else 0
+            avg_data_time = np.mean(avg_data_times) if avg_data_times else 0
+            avg_training_time = np.mean(avg_training_times) if avg_training_times else 0
             
             summary['性能指标'] = {
                 '平均Batch时间(ms)': avg_batch_time * 1000,
@@ -722,7 +878,7 @@ class PerformanceMonitor(object):
                 '平均训练时间(ms)': avg_training_time * 1000,
                 '数据加载占比(%)': (avg_data_time / avg_batch_time * 100) if avg_batch_time > 0 else 0,
                 '训练占比(%)': (avg_training_time / avg_batch_time * 100) if avg_batch_time > 0 else 0,
-                '平均吞吐量(samples/sec)': np.mean(list(self.throughput_samples)) if len(self.throughput_samples) > 0 else 0
+                '平均吞吐量(samples/sec)': np.mean(throughputs) if throughputs else 0
             }
             
             # 添加step级别的详细统计
