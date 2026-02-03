@@ -8,6 +8,7 @@ from progress.bar import Bar
 from models.data_parallel import DataParallel
 from utils.utils import AverageMeter
 from utils.performance_monitor import PerformanceMonitor
+from utils.multi_gpu_debug import MultiGPUDebugger
 
 
 class ModelWithLoss(torch.nn.Module):
@@ -29,6 +30,15 @@ class BaseTrainer(object):
     self.loss_stats, self.loss = self._get_losses(opt)
     self.model_with_loss = ModelWithLoss(model, self.loss)
     self.performance_monitor = performance_monitor
+    
+    # 初始化多GPU调试器（仅在多GPU时启用）
+    self.multi_gpu_debugger = None
+    if len(opt.gpus) > 1:
+      self.multi_gpu_debugger = MultiGPUDebugger(
+        num_gpus=len(opt.gpus),
+        enable_detailed_timing=True
+      )
+      self.multi_gpu_debugger.print_nccl_info()
 
   def set_device(self, gpus, chunk_sizes, device):
     # 确保模型在CPU上（如果还没有移动）
@@ -42,7 +52,7 @@ class BaseTrainer(object):
       assert gpus == list(range(len(gpus))), f'设备ID必须从0开始连续: {gpus}'
       self.model_with_loss = DataParallel(
         self.model_with_loss, device_ids=gpus, 
-        chunk_sizes=chunk_sizes).to(device)
+        chunk_sizes=chunk_sizes, debugger=self.multi_gpu_debugger).to(device)
     else:
       self.model_with_loss = self.model_with_loss.to(device)
     
@@ -75,16 +85,25 @@ class BaseTrainer(object):
       if iter_id >= num_iters:
         break
       data_time.update(time.time() - end)
+      
+      # 记录数据加载时间
+      if self.multi_gpu_debugger:
+        self.multi_gpu_debugger.record_data_load_time(data_time.val)
 
       for k in batch:
         if k != 'meta':
           batch[k] = batch[k].to(device=opt.device, non_blocking=True)    
       
-      # 前向传播计时
+      # 前向传播计时（注意：DataParallel内部已经记录了详细时间）
       forward_start = time.time()
       output, loss, loss_stats = model_with_loss(batch)
       loss = loss.mean()
+      torch.cuda.synchronize()  # 确保所有GPU操作完成
       forward_time = time.time() - forward_start
+      
+      # 记录前向传播时间（如果debugger存在，它已经记录了更详细的时间）
+      if self.multi_gpu_debugger:
+        self.multi_gpu_debugger.record_forward_time(forward_time)
       
       backward_time = 0
       optimizer_time = 0
@@ -93,15 +112,28 @@ class BaseTrainer(object):
         backward_start = time.time()
         self.optimizer.zero_grad()
         loss.backward()
+        torch.cuda.synchronize()  # 确保反向传播完成
         backward_time = time.time() - backward_start
+        
+        if self.multi_gpu_debugger:
+          self.multi_gpu_debugger.record_backward_time(backward_time)
         
         # 优化器更新计时
         optimizer_start = time.time()
         self.optimizer.step()
+        torch.cuda.synchronize()  # 确保优化器更新完成
         optimizer_time = time.time() - optimizer_start
       
       batch_time.update(time.time() - end)
       end = time.time()
+      
+      # 采样GPU利用率（每10个iteration采样一次）
+      if self.multi_gpu_debugger and iter_id % 10 == 0:
+        self.multi_gpu_debugger.sample_gpu_utilization()
+      
+      # 打印性能统计（每50个iteration打印一次）
+      if self.multi_gpu_debugger and iter_id > 0 and iter_id % 50 == 0:
+        self.multi_gpu_debugger.print_timing_summary(iter_id, print_every=50)
 
       Bar.suffix = '{phase}: [{0}][{1}/{2}]|Tot: {total:} |ETA: {eta:} '.format(
         epoch, iter_id, num_iters, phase=phase,
@@ -154,6 +186,14 @@ class BaseTrainer(object):
             data_time_avg=data_time.avg if phase == 'train' else None,
             batch_time_avg=batch_time.avg if phase == 'train' else None
         )
+      
+      # 训练结束时进行性能诊断
+      if phase == 'train' and iter_id == num_iters - 1 and self.multi_gpu_debugger:
+        print("\n" + "="*60)
+        print("训练结束，进行性能诊断...")
+        print("="*60)
+        self.multi_gpu_debugger.diagnose_bottleneck()
+        self.multi_gpu_debugger.print_timing_summary(iter_id)
       
       del output, loss, loss_stats
     

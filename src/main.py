@@ -39,15 +39,25 @@ def main(opt):
   if len(opt.gpus) > 1:
     # 启用NCCL调试（可选，需要时取消注释）
     # os.environ['NCCL_DEBUG'] = 'INFO'
-    # 禁用P2P通信（如果GPU不支持或有问题）
-    os.environ['NCCL_P2P_DISABLE'] = '1'
+    # 注意：P2P禁用可能导致性能下降，如果GPU支持P2P，建议启用
+    # 先尝试不禁用P2P，如果出错再禁用
+    if 'NCCL_P2P_DISABLE' not in os.environ:
+      os.environ['NCCL_P2P_DISABLE'] = '0'  # 默认启用P2P以提高性能
+      print('提示: 默认启用P2P以提高性能，如果遇到NCCL错误，可以设置 NCCL_P2P_DISABLE=1')
     # 禁用InfiniBand（如果不可用）
-    os.environ['NCCL_IB_DISABLE'] = '1'
-    # 使用TCP socket进行通信
-    os.environ['NCCL_SOCKET_IFNAME'] = 'lo'  # 使用loopback接口
+    if 'NCCL_IB_DISABLE' not in os.environ:
+      os.environ['NCCL_IB_DISABLE'] = '1'
+    # 使用TCP socket进行通信（如果设置了）
+    if 'NCCL_SOCKET_IFNAME' not in os.environ:
+      os.environ['NCCL_SOCKET_IFNAME'] = 'lo'  # 使用loopback接口
     # 设置超时时间
-    os.environ['NCCL_TIMEOUT'] = '1800'  # 30分钟超时
-    print('NCCL环境变量已设置 (P2P禁用, IB禁用, 使用TCP socket)')
+    if 'NCCL_TIMEOUT' not in os.environ:
+      os.environ['NCCL_TIMEOUT'] = '1800'
+    print('NCCL环境变量:')
+    print(f'  NCCL_P2P_DISABLE={os.environ.get("NCCL_P2P_DISABLE")} (0=启用P2P, 1=禁用P2P)')
+    print(f'  NCCL_IB_DISABLE={os.environ.get("NCCL_IB_DISABLE")}')
+    print(f'  NCCL_SOCKET_IFNAME={os.environ.get("NCCL_SOCKET_IFNAME")}')
+    print(f'  提示: 如果性能低，检查P2P是否启用')
   
   torch.backends.cudnn.benchmark = not opt.not_cuda_benchmark and not opt.test
   

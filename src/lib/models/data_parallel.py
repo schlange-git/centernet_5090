@@ -1,4 +1,5 @@
 import torch
+import time
 from torch.nn.modules import Module
 from torch.nn.parallel.scatter_gather import gather
 from torch.nn.parallel.replicate import replicate
@@ -41,7 +42,7 @@ class _DataParallel(Module):
 
     # TODO: update notes/cuda.rst when this class handles 8+ GPUs well
 
-    def __init__(self, module, device_ids=None, output_device=None, dim=0, chunk_sizes=None):
+    def __init__(self, module, device_ids=None, output_device=None, dim=0, chunk_sizes=None, debugger=None):
         super(_DataParallel, self).__init__()
 
         if not torch.cuda.is_available():
@@ -58,18 +59,59 @@ class _DataParallel(Module):
         self.device_ids = device_ids
         self.chunk_sizes = chunk_sizes
         self.output_device = output_device
+        self.debugger = debugger  # 性能调试器
+        self._iter_count = 0  # 迭代计数
         if len(self.device_ids) == 1:
             self.module.cuda(device_ids[0])
 
     def forward(self, *inputs, **kwargs):
         if not self.device_ids:
             return self.module(*inputs, **kwargs)
-        inputs, kwargs = self.scatter(inputs, kwargs, self.device_ids, self.chunk_sizes)
+        
+        # 性能监控：数据分发
+        if self.debugger and len(self.device_ids) > 1:
+            scatter_start = time.time()
+            inputs, kwargs = self.scatter(inputs, kwargs, self.device_ids, self.chunk_sizes)
+            torch.cuda.synchronize()
+            scatter_time = time.time() - scatter_start
+            self.debugger.timing_stats['scatter_time'].append(scatter_time)
+        else:
+            inputs, kwargs = self.scatter(inputs, kwargs, self.device_ids, self.chunk_sizes)
+        
         if len(self.device_ids) == 1:
             return self.module(*inputs[0], **kwargs[0])
-        replicas = self.replicate(self.module, self.device_ids[:len(inputs)])
+        
+        # 性能监控：模型复制（通常只在第一个batch）
+        if self.debugger:
+            replicate_start = time.time()
+            replicas = self.replicate(self.module, self.device_ids[:len(inputs)])
+            torch.cuda.synchronize()
+            replicate_time = time.time() - replicate_start
+            if self._iter_count < 5:  # 只记录前几个batch
+                self.debugger.timing_stats['replicate_time'].append(replicate_time)
+        else:
+            replicas = self.replicate(self.module, self.device_ids[:len(inputs)])
+        
+        # 前向传播
+        forward_start = time.time()
         outputs = self.parallel_apply(replicas, inputs, kwargs)
-        return self.gather(outputs, self.output_device)
+        torch.cuda.synchronize()
+        forward_time = time.time() - forward_start
+        if self.debugger:
+            self.debugger.timing_stats['forward_time'].append(forward_time)
+        
+        # 性能监控：结果收集
+        if self.debugger:
+            gather_start = time.time()
+            result = self.gather(outputs, self.output_device)
+            torch.cuda.synchronize()
+            gather_time = time.time() - gather_start
+            self.debugger.timing_stats['gather_time'].append(gather_time)
+            self._iter_count += 1
+        else:
+            result = self.gather(outputs, self.output_device)
+        
+        return result
 
     def replicate(self, module, device_ids):
         return replicate(module, device_ids)
@@ -116,8 +158,9 @@ def data_parallel(module, inputs, device_ids=None, output_device=None, dim=0, mo
     outputs = parallel_apply(replicas, inputs, module_kwargs, used_device_ids)
     return gather(outputs, output_device, dim)
 
-def DataParallel(module, device_ids=None, output_device=None, dim=0, chunk_sizes=None):
+def DataParallel(module, device_ids=None, output_device=None, dim=0, chunk_sizes=None, debugger=None):
     if chunk_sizes is None:
+        # 标准DataParallel不支持debugger，需要包装
         return torch.nn.DataParallel(module, device_ids, output_device, dim)
     standard_size = True
     for i in range(1, len(chunk_sizes)):
@@ -125,4 +168,4 @@ def DataParallel(module, device_ids=None, output_device=None, dim=0, chunk_sizes
             standard_size = False
     if standard_size:
         return torch.nn.DataParallel(module, device_ids, output_device, dim)
-    return _DataParallel(module, device_ids, output_device, dim, chunk_sizes)
+    return _DataParallel(module, device_ids, output_device, dim, chunk_sizes, debugger=debugger)
