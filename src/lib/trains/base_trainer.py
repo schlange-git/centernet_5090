@@ -31,7 +31,15 @@ class BaseTrainer(object):
     self.performance_monitor = performance_monitor
 
   def set_device(self, gpus, chunk_sizes, device):
+    # 确保模型在CPU上（如果还没有移动）
+    if next(self.model_with_loss.parameters()).is_cuda:
+      print('警告: 模型已在GPU上，先移动到CPU')
+      self.model_with_loss = self.model_with_loss.cpu()
+    
     if len(gpus) > 1:
+      print(f'使用DataParallel，设备ID: {gpus}, chunk_sizes: {chunk_sizes}')
+      # 确保device_ids正确（应该是[0, 1, ..., n-1]）
+      assert gpus == list(range(len(gpus))), f'设备ID必须从0开始连续: {gpus}'
       self.model_with_loss = DataParallel(
         self.model_with_loss, device_ids=gpus, 
         chunk_sizes=chunk_sizes).to(device)

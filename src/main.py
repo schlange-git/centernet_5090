@@ -23,17 +23,68 @@ from utils.performance_monitor import PerformanceMonitor
 
 def main(opt):
   torch.manual_seed(opt.seed)
+  
+  # 必须在初始化CUDA之前设置CUDA_VISIBLE_DEVICES
+  os.environ['CUDA_VISIBLE_DEVICES'] = opt.gpus_str
+  
+  # 设置CUDA_VISIBLE_DEVICES后，设备ID会重新映射，需要更新opt.gpus
+  # 设置后可见的设备总是从0开始编号
+  original_gpus = opt.gpus.copy()
+  if opt.gpus[0] >= 0:
+    num_gpus = len(opt.gpus)
+    opt.gpus = list(range(num_gpus))  # 重新映射为 [0, 1, ..., n-1]
+    print(f'设备重新映射: 物理GPU {original_gpus} (CUDA_VISIBLE_DEVICES={opt.gpus_str}) -> 逻辑设备: {opt.gpus}')
+  
+  # 设置NCCL环境变量以解决多GPU通信问题
+  if len(opt.gpus) > 1:
+    # 启用NCCL调试（可选，需要时取消注释）
+    # os.environ['NCCL_DEBUG'] = 'INFO'
+    # 禁用P2P通信（如果GPU不支持或有问题）
+    os.environ['NCCL_P2P_DISABLE'] = '1'
+    # 禁用InfiniBand（如果不可用）
+    os.environ['NCCL_IB_DISABLE'] = '1'
+    # 使用TCP socket进行通信
+    os.environ['NCCL_SOCKET_IFNAME'] = 'lo'  # 使用loopback接口
+    # 设置超时时间
+    os.environ['NCCL_TIMEOUT'] = '1800'  # 30分钟超时
+    print('NCCL环境变量已设置 (P2P禁用, IB禁用, 使用TCP socket)')
+  
   torch.backends.cudnn.benchmark = not opt.not_cuda_benchmark and not opt.test
+  
+  # 现在可以安全地打印CUDA信息（在设置CUDA_VISIBLE_DEVICES之后）
+  try:
+    print('cuDNN 状态: enabled={}, benchmark={}, deterministic={}, version={}'.format(
+      torch.backends.cudnn.enabled,
+      torch.backends.cudnn.benchmark,
+      torch.backends.cudnn.deterministic,
+      torch.backends.cudnn.version()
+    ))
+    print('CUDA 可用: {}, GPU 数量: {}'.format(
+      torch.cuda.is_available(),
+      torch.cuda.device_count() if torch.cuda.is_available() else 0
+    ))
+    # 打印GPU显存信息（现在显示的是重新映射后的设备）
+    if torch.cuda.is_available():
+      for i in range(torch.cuda.device_count()):
+        props = torch.cuda.get_device_properties(i)
+        allocated = torch.cuda.memory_allocated(i) / (1024**3)  # GB
+        reserved = torch.cuda.memory_reserved(i) / (1024**3)  # GB
+        total = props.total_memory / (1024**3)  # GB
+        print('GPU {}: {} | 显存: {:.2f}GB / {:.2f}GB (已分配: {:.2f}GB)'.format(
+          i, props.name, reserved, total, allocated))
+  except Exception as _e:
+    print('查询 cuDNN/CUDA 状态时出错: {}'.format(_e))
+  
   Dataset = get_dataset(opt.dataset, opt.task)
   opt = opts().update_dataset_info_and_set_heads(opt, Dataset)
   print(opt)
 
   logger = Logger(opt)
-
-  os.environ['CUDA_VISIBLE_DEVICES'] = opt.gpus_str
+  
   opt.device = torch.device('cuda' if opt.gpus[0] >= 0 else 'cpu')
   
   print('Creating model...')
+  # 模型在CPU上创建，稍后在set_device中移动到GPU
   model = create_model(opt.arch, opt.heads, opt.head_conv)
   optimizer = torch.optim.Adam(model.parameters(), opt.lr)
   start_epoch = 0
